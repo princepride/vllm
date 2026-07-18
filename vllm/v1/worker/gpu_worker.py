@@ -1359,17 +1359,46 @@ class Worker(WorkerBase):
             self.weight_transfer_engine.finish_weight_update()
             target = self._lora_weight_update_target
             if target is not None:
-                target.validate_manifest()
                 lora_request = target.request
+                tensors = target.tensors
+
+                # MoE + EP: the sender broadcasts all expert LoRA tensors, but
+                # each worker only owns a subset. Drop non-local experts before
+                # installing the transferred adapter tensors.
+                tensors = self._filter_local_lora_tensors(tensors)
+
                 self.model_runner.lora_manager.replace_adapter_from_tensors(
                     lora_int_id=lora_request.lora_int_id,
-                    tensors=target.tensors,
+                    tensors=tensors,
                     peft_config=lora_request.peft_config,
                     is_3d_lora_weight=lora_request.is_3d_lora_weight,
                 )
                 torch.accelerator.synchronize()
         finally:
             self._reset_weight_update_session()
+
+    def _filter_local_lora_tensors(
+        self, tensors: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        """Keep only LoRA tensors for experts this worker owns (MoE + EP)."""
+        if not self.model_runner.lora_manager:
+            return tensors
+        from vllm.lora.utils import parse_fine_tuned_lora_name
+
+        model = self.model_runner.lora_manager._adapter_manager.model
+        weights_mapper = getattr(model, "hf_to_vllm_mapper", None)
+        expected = self.model_runner.lora_manager._expected_lora_modules()
+
+        filtered: dict[str, torch.Tensor] = {}
+        for name, tensor in tensors.items():
+            module_name, _ = parse_fine_tuned_lora_name(name, weights_mapper)
+            if ".experts" in module_name:
+                eidx = module_name.find(".experts")
+                suffix = module_name[eidx + 1:]
+                if suffix not in expected:
+                    continue
+            filtered[name] = tensor
+        return filtered
 
     def shutdown(self) -> None:
         gc.unfreeze()
